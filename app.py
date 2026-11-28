@@ -179,6 +179,7 @@ def logout() -> None:
         )
     st.session_state.user = None
     st.session_state.logged_pages = []
+    # Keep consent_accepted for this browser session (banner already accepted).
     st.rerun()
 
 

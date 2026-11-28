@@ -12,10 +12,22 @@ KEY_PATH = BASE_DIR / "secrets" / "fernet.key"
 
 
 def ensure_fernet_key() -> bytes:
-    """Load or create a Fernet key for reversible encryption (bonus)."""
+    """
+    Load or create a Fernet key for reversible encryption (bonus).
+    Never silently rotate an existing key path — deleting the key makes old
+    ciphertext permanently unrecoverable.
+    """
     KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
     if KEY_PATH.exists():
-        return KEY_PATH.read_bytes().strip()
+        raw = KEY_PATH.read_bytes().strip()
+        if not raw:
+            raise ValueError(
+                f"Fernet key file is empty: {KEY_PATH}. "
+                "Restore secrets/fernet.key or re-anonymize patients after creating a new key."
+            )
+        # Validate key format early
+        Fernet(raw)
+        return raw
     key = Fernet.generate_key()
     KEY_PATH.write_bytes(key)
     return key
@@ -28,6 +40,9 @@ def get_fernet() -> Fernet:
 def encrypt_text(plaintext: str | None) -> str:
     if plaintext is None:
         plaintext = ""
+    if plaintext == "":
+        # Avoid writing empty ciphertext over real blobs by accident in notebooks.
+        raise ValueError("Refusing to encrypt empty plaintext for patient PII.")
     token = get_fernet().encrypt(plaintext.encode("utf-8"))
     return token.decode("utf-8")
 
@@ -38,7 +53,10 @@ def decrypt_text(token: str | None) -> str:
     try:
         return get_fernet().decrypt(token.encode("utf-8")).decode("utf-8")
     except (InvalidToken, ValueError):
-        return "[decrypt-error]"
+        return (
+            "[decrypt-error: wrong or missing Fernet key — "
+            "do not delete secrets/fernet.key; re-run Admin Anonymize after restoring key]"
+        )
 
 
 def mask_name(patient_id: int) -> str:
