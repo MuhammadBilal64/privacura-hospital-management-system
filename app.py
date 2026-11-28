@@ -183,21 +183,6 @@ def logout() -> None:
     st.rerun()
 
 
-def admin_raw_fields(row: dict) -> tuple[str, str, str]:
-    """Admin full access: plaintext if present, else Fernet-decrypt after anonymize."""
-    if row.get("is_anonymized") and not row.get("name"):
-        return (
-            privacy.decrypt_text(row.get("encrypted_name")),
-            privacy.decrypt_text(row.get("encrypted_contact")),
-            privacy.decrypt_text(row.get("encrypted_diagnosis")),
-        )
-    return (
-        row.get("name") or "",
-        row.get("contact") or "",
-        row.get("diagnosis") or "",
-    )
-
-
 def patients_for_role(role: str) -> pd.DataFrame:
     rows = db.list_patients_for_role(role)
     mark_sync()
@@ -205,18 +190,29 @@ def patients_for_role(role: str) -> pd.DataFrame:
         return pd.DataFrame()
 
     if role == "admin":
+        # Show real DB plaintext (empty after anonymize) + separate Fernet recovery
+        # so screenshots prove both "cleared" and Admin full access.
         view = []
         for r in rows:
-            raw_name, raw_contact, raw_diagnosis = admin_raw_fields(r)
+            recovered_name = recovered_contact = recovered_diagnosis = ""
+            if r.get("is_anonymized"):
+                recovered_name = privacy.decrypt_text(r.get("encrypted_name"))
+                recovered_contact = privacy.decrypt_text(r.get("encrypted_contact"))
+                recovered_diagnosis = privacy.decrypt_text(
+                    r.get("encrypted_diagnosis")
+                )
             view.append(
                 {
                     "patient_id": r["patient_id"],
-                    "name": raw_name,
-                    "contact": raw_contact,
-                    "diagnosis": raw_diagnosis,
+                    "name": r.get("name"),
+                    "contact": r.get("contact"),
+                    "diagnosis": r.get("diagnosis"),
                     "anonymized_name": r["anonymized_name"],
                     "anonymized_contact": r["anonymized_contact"],
                     "anonymized_diagnosis": r["anonymized_diagnosis"],
+                    "recovered_name": recovered_name or None,
+                    "recovered_contact": recovered_contact or None,
+                    "recovered_diagnosis": recovered_diagnosis or None,
                     "is_anonymized": r["is_anonymized"],
                     "consent_given": r["consent_given"],
                     "retention_until": r["retention_until"],
@@ -278,6 +274,10 @@ def page_patients() -> None:
             c2.metric("Anonymized", counts["anonymized"])
             c3.metric("Pending anonymize", counts["pending"])
             c4.metric("Audit log entries", counts["logs"])
+            st.caption(
+                "After Anonymize, `name` / `contact` / `diagnosis` stay empty in the "
+                "table; Admin recovers them via `recovered_*` (Fernet)."
+            )
         except Exception as exc:
             st.warning(f"Could not load dashboard totals: {exc}")
 
@@ -651,13 +651,23 @@ def page_activity() -> None:
         "Admin viewed activity graphs (why: monitoring)",
     )
     try:
+        import matplotlib.pyplot as plt
+
         series = audit.actions_per_day()
         mark_sync()
         if not series:
             st.info("No activity to chart yet.")
         else:
-            chart_df = pd.DataFrame(series).set_index("day")
-            st.bar_chart(chart_df)
+            chart_df = pd.DataFrame(series)
+            fig, ax = plt.subplots(figsize=(10, 4.2))
+            ax.bar(chart_df["day"], chart_df["actions"], color="#2F6FED")
+            ax.set_xlabel("Day")
+            ax.set_ylabel("Actions")
+            ax.set_title("User actions per day")
+            ax.tick_params(axis="x", rotation=30)
+            fig.tight_layout()
+            st.pyplot(fig, clear_figure=True)
+            st.dataframe(chart_df, width="stretch", hide_index=True)
     except Exception as exc:
         st.error(f"Graph error: {exc}")
 
@@ -753,7 +763,7 @@ def main_dashboard() -> None:
             "Backup / Export",
         ]
 
-    choice = st.sidebar.radio("Navigate", pages)
+    choice = st.sidebar.selectbox("Navigate", pages, key="nav_select")
     if st.sidebar.button("Logout"):
         logout()
 
