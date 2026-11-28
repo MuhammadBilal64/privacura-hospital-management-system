@@ -235,7 +235,8 @@ def patients_for_role(role: str) -> pd.DataFrame:
                     or "(pending Admin anonymize)",
                     "anonymized_contact": r["anonymized_contact"]
                     or "(pending Admin anonymize)",
-                    "anonymized_diagnosis": r["anonymized_diagnosis"]
+                    # Assignment: Doctor → anonymized data only (incl. diagnosis)
+                    "anonymized_diagnosis": r.get("anonymized_diagnosis")
                     or "(pending Admin anonymize)",
                     "is_anonymized": r["is_anonymized"],
                     "date_added": r["date_added"],
@@ -269,6 +270,17 @@ def page_patients() -> None:
         f"Viewed patient list as {role} (why: clinical/admin workflow)",
     )
 
+    if role == "admin":
+        try:
+            counts = db.dashboard_counts()
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Patients", counts["patients"])
+            c2.metric("Anonymized", counts["anonymized"])
+            c3.metric("Pending anonymize", counts["pending"])
+            c4.metric("Audit log entries", counts["logs"])
+        except Exception as exc:
+            st.warning(f"Could not load dashboard totals: {exc}")
+
     try:
         df = patients_for_role(role)
         if df.empty:
@@ -280,8 +292,8 @@ def page_patients() -> None:
 
     if role == "doctor":
         st.info(
-            "Doctor access is read-only anonymized data "
-            "(Confidentiality / least privilege)."
+            "Doctor sees anonymized data only (ANON_* / XXX-XXX-* / DIAG_*). "
+            "No add/edit/audit access."
         )
         return
 
@@ -303,44 +315,42 @@ def page_patients() -> None:
         if st.form_submit_button("Add record"):
             if not assert_can_mutate():
                 pass
-            elif not name.strip() or not contact.strip() or not diagnosis.strip():
-                st.error("All fields are required (validation).")
-            elif not consent:
-                st.error("Consent required before creating a record (GDPR).")
             else:
-                try:
-                    pid = db.add_patient(
-                        name,
-                        contact,
-                        diagnosis,
-                        consent_given=True,
-                        retention_days=int(retention_days),
-                    )
-                    audit.write_log(
-                        user["user_id"],
-                        role,
-                        "update",
-                        f"Added patient_id={pid} (why: registration)",
-                    )
-                    mark_sync()
-                    st.success(f"Patient #{pid} added.")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Failed to add patient: {exc}")
+                err = db.validate_patient_fields(name, contact, diagnosis)
+                if err:
+                    st.error(err)
+                elif not consent:
+                    st.error("Consent required before creating a record (GDPR).")
+                else:
+                    try:
+                        pid = db.add_patient(
+                            name,
+                            contact,
+                            diagnosis,
+                            consent_given=True,
+                            retention_days=int(retention_days),
+                        )
+                        audit.write_log(
+                            user["user_id"],
+                            role,
+                            "update",
+                            f"Added patient_id={pid} (why: registration)",
+                        )
+                        mark_sync()
+                        st.success(f"Patient #{pid} added.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Failed to add patient: {exc}")
 
     st.markdown("#### Edit patient")
     st.caption(
-        "Receptionist may edit **non-anonymized** records only. "
-        "Admin may reset an anonymized record (clears masks; must re-anonymize)."
+        "Receptionist may edit **non-anonymized** records only (typed fresh; "
+        "no stored sensitive values are shown). "
+        "Admin may reset an anonymized record (must re-anonymize after)."
     )
     try:
-        all_rows = db.list_patients()
-        if role == "receptionist":
-            editable_ids = [
-                r["patient_id"] for r in all_rows if not r["is_anonymized"]
-            ]
-        else:
-            editable_ids = [r["patient_id"] for r in all_rows]
+        # Role-safe ID list — never SELECT * for receptionist
+        editable_ids = db.list_editable_patient_ids(role)
     except Exception as exc:
         editable_ids = []
         st.error(f"Could not load patient IDs: {exc}")
@@ -362,44 +372,49 @@ def page_patients() -> None:
             if st.form_submit_button("Save changes"):
                 if not assert_can_mutate():
                     pass
-                elif not name.strip() or not contact.strip() or not diagnosis.strip():
-                    st.error("All fields are required (validation).")
                 else:
-                    try:
-                        status = db.update_patient(
-                            pid,
-                            name,
-                            contact,
-                            diagnosis,
-                            allow_anonymized_reset=(role == "admin" and admin_reset),
-                        )
-                        if status == "ok":
-                            audit.write_log(
-                                user["user_id"],
-                                role,
-                                "update",
-                                f"Updated patient_id={pid} "
-                                "(why: record correction)",
+                    err = db.validate_patient_fields(name, contact, diagnosis)
+                    if err:
+                        st.error(err)
+                    else:
+                        try:
+                            status = db.update_patient(
+                                pid,
+                                name,
+                                contact,
+                                diagnosis,
+                                allow_anonymized_reset=(
+                                    role == "admin" and admin_reset
+                                ),
                             )
-                            mark_sync()
-                            st.success("Patient updated.")
-                            st.rerun()
-                        elif status == "blocked_anonymized":
-                            audit.write_log(
-                                user["user_id"],
-                                role,
-                                "update",
-                                f"DENIED edit patient_id={pid} "
-                                "(why: record already anonymized)",
-                            )
-                            st.error(
-                                "Blocked: record is anonymized. "
-                                "Receptionist cannot edit it; Admin must enable reset."
-                            )
-                        else:
-                            st.error("Patient not found.")
-                    except Exception as exc:
-                        st.error(f"Update failed: {exc}")
+                            if status == "ok":
+                                audit.write_log(
+                                    user["user_id"],
+                                    role,
+                                    "update",
+                                    f"Updated patient_id={pid} "
+                                    "(why: record correction)",
+                                )
+                                mark_sync()
+                                st.success("Patient updated.")
+                                st.rerun()
+                            elif status == "blocked_anonymized":
+                                audit.write_log(
+                                    user["user_id"],
+                                    role,
+                                    "update",
+                                    f"DENIED edit patient_id={pid} "
+                                    "(why: record already anonymized)",
+                                )
+                                st.error(
+                                    "Blocked: record is anonymized. "
+                                    "Receptionist cannot edit it; "
+                                    "Admin must enable reset."
+                                )
+                            else:
+                                st.error("Patient not found.")
+                        except Exception as exc:
+                            st.error(f"Update failed: {exc}")
 
 
 def page_anonymize() -> None:
@@ -410,7 +425,7 @@ def page_anonymize() -> None:
     user = current_user()
     st.subheader("Anonymize Data")
     st.caption(
-        "Admin action: mask identifiers (ANON_*, XXX-XXX-*, DIAG_*), "
+        "Admin action: mask identifiers (ANON_*, XXX-XXX-*), "
         "Fernet-encrypt raw fields, then **clear plaintext** from the database."
     )
     log_page_view_once(

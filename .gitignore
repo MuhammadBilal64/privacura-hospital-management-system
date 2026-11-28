@@ -5,6 +5,11 @@ venv/
 .env
 .DS_Store
 .ipynb_checkpoints/
-secrets/fernet.key
-_pdf_extract.txt
 *.log
+~$*
+.~$*
+*.tmp
+_pdf_extract.txt
+_build_*.py
+_capture_*.py
+_check_*.py

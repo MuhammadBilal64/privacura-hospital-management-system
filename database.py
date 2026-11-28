@@ -22,6 +22,17 @@ SEED_USERS = [
     (3, "Alice_recep", "rec123", "receptionist"),
 ]
 
+# Assignment only requires seed users. Sample patients make the demo/screenshots usable
+# (not required by the brief, but needed to show RBAC/anonymize without empty tables).
+SEED_PATIENTS = [
+    ("Jane Doe", "555-010-4592", "Hypertension"),
+    ("Ali Khan", "555-010-8831", "Type 2 Diabetes"),
+    ("Sara Ahmed", "0300-1234567", "Asthma"),
+    ("Omar Farooq", "021-34567890", "Migraine"),
+    ("Hina Malik", "555-010-2211", "Anemia"),
+    ("Bilal Sheikh", "555-010-7788", "Allergy"),
+]
+
 
 def get_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -92,6 +103,22 @@ def init_db() -> None:
                 conn.execute(
                     "INSERT INTO users (user_id, username, password, role) VALUES (?, ?, ?, ?)",
                     (user_id, username, hash_password(plaintext), role),
+                )
+
+        patient_count = conn.execute("SELECT COUNT(*) AS c FROM patients").fetchone()["c"]
+        if patient_count == 0:
+            now = datetime.now()
+            retention_until = (now + timedelta(days=DEFAULT_RETENTION_DAYS)).date().isoformat()
+            stamp = now.isoformat(timespec="seconds")
+            for name, contact, diagnosis in SEED_PATIENTS:
+                conn.execute(
+                    """
+                    INSERT INTO patients (
+                        name, contact, diagnosis,
+                        consent_given, retention_until, date_added, is_anonymized
+                    ) VALUES (?, ?, ?, 1, ?, ?, 0)
+                    """,
+                    (name, contact, diagnosis, retention_until, stamp),
                 )
 
 
@@ -215,6 +242,7 @@ def list_patients_for_role(role: str) -> list[dict[str, Any]]:
                 "SELECT * FROM patients ORDER BY patient_id"
             ).fetchall()
         elif role == "doctor":
+            # Assignment: Doctor gets anonymized data only (no plaintext PII)
             rows = conn.execute(
                 """
                 SELECT patient_id, anonymized_name, anonymized_contact,
@@ -224,6 +252,7 @@ def list_patients_for_role(role: str) -> list[dict[str, Any]]:
                 """
             ).fetchall()
         elif role == "receptionist":
+            # No name/contact/diagnosis/ciphertext — metadata only
             rows = conn.execute(
                 """
                 SELECT patient_id, consent_given, is_anonymized,
@@ -237,6 +266,60 @@ def list_patients_for_role(role: str) -> list[dict[str, Any]]:
         return [dict(r) for r in rows]
 
 
+def list_editable_patient_ids(role: str) -> list[int]:
+    """Return editable patient_ids without loading PII columns."""
+    with db_session() as conn:
+        if role == "receptionist":
+            rows = conn.execute(
+                """
+                SELECT patient_id FROM patients
+                WHERE is_anonymized = 0
+                ORDER BY patient_id
+                """
+            ).fetchall()
+        elif role == "admin":
+            rows = conn.execute(
+                "SELECT patient_id FROM patients ORDER BY patient_id"
+            ).fetchall()
+        else:
+            return []
+        return [int(r["patient_id"]) for r in rows]
+
+
+def dashboard_counts() -> dict[str, int]:
+    with db_session() as conn:
+        total = conn.execute("SELECT COUNT(*) AS c FROM patients").fetchone()["c"]
+        anon = conn.execute(
+            "SELECT COUNT(*) AS c FROM patients WHERE is_anonymized = 1"
+        ).fetchone()["c"]
+        logs = conn.execute("SELECT COUNT(*) AS c FROM logs").fetchone()["c"]
+        today = datetime.now().date().isoformat()
+        expired = conn.execute(
+            """
+            SELECT COUNT(*) AS c FROM patients
+            WHERE retention_until IS NOT NULL AND retention_until < ?
+            """,
+            (today,),
+        ).fetchone()["c"]
+        return {
+            "patients": int(total),
+            "anonymized": int(anon),
+            "pending": int(total) - int(anon),
+            "logs": int(logs),
+            "expired": int(expired),
+        }
+
+
+def validate_patient_fields(name: str, contact: str, diagnosis: str) -> str | None:
+    """Return error message or None if OK."""
+    if not name.strip() or not contact.strip() or not diagnosis.strip():
+        return "All fields are required."
+    digits = "".join(ch for ch in contact if ch.isdigit())
+    if len(digits) < 7:
+        return "Contact must contain at least 7 digits."
+    return None
+
+
 def save_anonymization(
     patient_id: int,
     anonymized_name: str,
@@ -247,9 +330,9 @@ def save_anonymization(
     encrypted_diagnosis: str,
 ) -> None:
     """
-    Mask + encrypt, then CLEAR plaintext PII columns.
-    Confidentiality: stolen DB should not expose clear name/contact/diagnosis.
-    Admin recovers raw values via Fernet decrypt of encrypted_* fields.
+    Mask + encrypt name/contact/diagnosis (assignment: mask sensitive identifiers).
+    Clear plaintext columns. Doctor only sees anonymized_* via role query;
+    Admin recovers raw values with Fernet decrypt.
     """
     with db_session() as conn:
         conn.execute(
