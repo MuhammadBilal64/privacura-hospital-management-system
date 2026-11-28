@@ -206,11 +206,19 @@ def save_anonymization(
     encrypted_contact: str,
     encrypted_diagnosis: str,
 ) -> None:
+    """
+    Mask + encrypt, then CLEAR plaintext PII columns.
+    Confidentiality: stolen DB should not expose clear name/contact/diagnosis.
+    Admin recovers raw values via Fernet decrypt of encrypted_* fields.
+    """
     with db_session() as conn:
         conn.execute(
             """
             UPDATE patients
-            SET anonymized_name = ?,
+            SET name = NULL,
+                contact = NULL,
+                diagnosis = NULL,
+                anonymized_name = ?,
                 anonymized_contact = ?,
                 anonymized_diagnosis = ?,
                 encrypted_name = ?,
@@ -253,6 +261,17 @@ def purge_expired_patients() -> int:
             (today,),
         )
         return cur.rowcount
+
+
+def force_expire_patient(patient_id: int) -> bool:
+    """Demo helper: set retention_until to yesterday so purge can be demonstrated."""
+    yesterday = (datetime.now().date() - timedelta(days=1)).isoformat()
+    with db_session() as conn:
+        cur = conn.execute(
+            "UPDATE patients SET retention_until = ? WHERE patient_id = ?",
+            (yesterday, patient_id),
+        )
+        return cur.rowcount > 0
 
 
 def patients_as_rows_for_export() -> list[dict[str, Any]]:

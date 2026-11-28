@@ -29,14 +29,14 @@ Passwords are stored as **SHA-256 hashes** (hashlib), not plaintext.
 
 ## CIA mapping
 
-- **Confidentiality** — login, RBAC, masking (`ANON_*`, `XXX-XXX-*`, `DIAG_*`), Fernet reversible encryption
-- **Integrity** — activity logs (who / what / when / why), validation, Admin **Integrity Audit Log**
+- **Confidentiality** — login, RBAC, masking (`ANON_*`, `XXX-XXX-*`, `DIAG_*`), Fernet encryption; **plaintext cleared** after Anonymize
+- **Integrity** — activity logs (who / what / when / why), RBAC mutation checks, Admin **Integrity Audit Log**
 - **Availability** — try/except on login & DB errors, CSV export, uptime + last sync footer
 
 ## GDPR / bonus
 
 - Consent banner before login
-- Data retention timer + Admin purge
+- Data retention timer + Admin purge (force-expire demo available)
 - Activity graphs (actions per day)
 - Fernet encrypt/decrypt for Admin
 

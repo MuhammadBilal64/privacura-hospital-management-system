@@ -61,7 +61,7 @@ def mask_diagnosis(patient_id: int) -> str:
 def anonymize_patient_fields(patient: dict) -> dict:
     """
     Build anonymized + Fernet-encrypted payloads for Admin Anonymize Data action.
-    Raw plaintext remains in DB for Admin; non-admin views never receive it.
+    Caller must clear plaintext columns after save (see database.save_anonymization).
     """
     pid = int(patient["patient_id"])
     name = patient.get("name") or ""
