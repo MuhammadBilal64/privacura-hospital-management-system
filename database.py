@@ -153,16 +153,24 @@ def update_patient(
     name: str,
     contact: str,
     diagnosis: str,
-) -> bool:
+    *,
+    allow_anonymized_reset: bool = False,
+) -> str:
+    """
+    Update raw patient fields.
+    Returns: 'ok' | 'missing' | 'blocked_anonymized'
+    Anonymized records cannot be silently rewritten (Integrity/Confidentiality).
+    Only Admin may reset them via allow_anonymized_reset=True.
+    """
     with db_session() as conn:
         row = conn.execute(
             "SELECT is_anonymized FROM patients WHERE patient_id = ?",
             (patient_id,),
         ).fetchone()
         if row is None:
-            return False
-        # If already anonymized, updating raw fields resets anonymization state
-        # so Admin must re-run Anonymize Data (integrity / transparency).
+            return "missing"
+        if row["is_anonymized"] and not allow_anonymized_reset:
+            return "blocked_anonymized"
         conn.execute(
             """
             UPDATE patients
@@ -178,7 +186,7 @@ def update_patient(
             """,
             (name.strip(), contact.strip(), diagnosis.strip(), patient_id),
         )
-        return True
+        return "ok"
 
 
 def get_patient(patient_id: int) -> Optional[dict[str, Any]]:
@@ -194,6 +202,38 @@ def list_patients() -> list[dict[str, Any]]:
         rows = conn.execute(
             "SELECT * FROM patients ORDER BY patient_id"
         ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_patients_for_role(role: str) -> list[dict[str, Any]]:
+    """
+    Confidentiality: do not SELECT plaintext/ciphertext columns for non-admin roles.
+    """
+    with db_session() as conn:
+        if role == "admin":
+            rows = conn.execute(
+                "SELECT * FROM patients ORDER BY patient_id"
+            ).fetchall()
+        elif role == "doctor":
+            rows = conn.execute(
+                """
+                SELECT patient_id, anonymized_name, anonymized_contact,
+                       anonymized_diagnosis, is_anonymized, date_added
+                FROM patients
+                ORDER BY patient_id
+                """
+            ).fetchall()
+        elif role == "receptionist":
+            rows = conn.execute(
+                """
+                SELECT patient_id, consent_given, is_anonymized,
+                       retention_until, date_added
+                FROM patients
+                ORDER BY patient_id
+                """
+            ).fetchall()
+        else:
+            return []
         return [dict(r) for r in rows]
 
 

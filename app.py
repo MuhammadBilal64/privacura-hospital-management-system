@@ -33,7 +33,8 @@ if "consent_accepted" not in st.session_state:
 if "user" not in st.session_state:
     st.session_state.user = None
 if "logged_pages" not in st.session_state:
-    st.session_state.logged_pages = set()
+    # Use list (not set) — Streamlit session state should stay JSON-serializable.
+    st.session_state.logged_pages = []
 
 
 def mark_sync() -> None:
@@ -49,11 +50,23 @@ def require_role(*roles: str) -> bool:
     return bool(user and user["role"] in roles)
 
 
+def deny_access(reason: str) -> None:
+    user = current_user()
+    st.error(reason)
+    if user:
+        audit.write_log(
+            user["user_id"],
+            user["role"],
+            "view",
+            f"DENIED: {reason}",
+        )
+
+
 def assert_can_mutate() -> bool:
     """Integrity: only admin/receptionist may add or edit patient records."""
     if require_role("admin", "receptionist"):
         return True
-    st.error("Unauthorized modification blocked (RBAC / Integrity).")
+    deny_access("Unauthorized modification blocked (RBAC / Integrity).")
     return False
 
 
@@ -62,11 +75,11 @@ def log_page_view_once(page_key: str, details: str) -> None:
     user = current_user()
     if not user:
         return
-    logged = st.session_state.logged_pages
+    logged = list(st.session_state.get("logged_pages") or [])
     if page_key in logged:
         return
     audit.write_log(user["user_id"], user["role"], "view", details)
-    logged.add(page_key)
+    logged.append(page_key)
     st.session_state.logged_pages = logged
     mark_sync()
 
@@ -133,7 +146,7 @@ def show_login() -> None:
                 st.error("Login failed. Invalid username or password.")
             else:
                 st.session_state.user = user
-                st.session_state.logged_pages = set()
+                st.session_state.logged_pages = []
                 audit.write_log(
                     user["user_id"],
                     user["role"],
@@ -162,10 +175,10 @@ def logout() -> None:
             user["user_id"],
             user["role"],
             "login",
-            f"Logout for {user['username']}",
+            f"Logout for {user['username']} (session end)",
         )
     st.session_state.user = None
-    st.session_state.logged_pages = set()
+    st.session_state.logged_pages = []
     st.rerun()
 
 
@@ -185,7 +198,7 @@ def admin_raw_fields(row: dict) -> tuple[str, str, str]:
 
 
 def patients_for_role(role: str) -> pd.DataFrame:
-    rows = db.list_patients()
+    rows = db.list_patients_for_role(role)
     mark_sync()
     if not rows:
         return pd.DataFrame()
@@ -217,7 +230,8 @@ def patients_for_role(role: str) -> pd.DataFrame:
             view.append(
                 {
                     "patient_id": r["patient_id"],
-                    "anonymized_name": r["anonymized_name"] or "(pending Admin anonymize)",
+                    "anonymized_name": r["anonymized_name"]
+                    or "(pending Admin anonymize)",
                     "anonymized_contact": r["anonymized_contact"]
                     or "(pending Admin anonymize)",
                     "anonymized_diagnosis": r["anonymized_diagnosis"]
@@ -228,7 +242,7 @@ def patients_for_role(role: str) -> pd.DataFrame:
             )
         return pd.DataFrame(view)
 
-    # Receptionist: cannot view sensitive or masked PII
+    # Receptionist: metadata only (no PII / no masks / no ciphertext)
     view = []
     for r in rows:
         view.append(
@@ -278,7 +292,7 @@ def page_patients() -> None:
         name = st.text_input("Name")
         contact = st.text_input("Contact")
         diagnosis = st.text_input("Diagnosis")
-        consent = st.checkbox("Patient consent obtained", value=True)
+        consent = st.checkbox("Patient consent obtained", value=False)
         retention_days = st.number_input(
             "Retention days (GDPR)",
             min_value=1,
@@ -314,18 +328,36 @@ def page_patients() -> None:
                     st.error(f"Failed to add patient: {exc}")
 
     st.markdown("#### Edit patient")
+    st.caption(
+        "Receptionist may edit **non-anonymized** records only. "
+        "Admin may reset an anonymized record (clears masks; must re-anonymize)."
+    )
     try:
-        all_ids = [r["patient_id"] for r in db.list_patients()]
+        all_rows = db.list_patients()
+        if role == "receptionist":
+            editable_ids = [
+                r["patient_id"] for r in all_rows if not r["is_anonymized"]
+            ]
+        else:
+            editable_ids = [r["patient_id"] for r in all_rows]
     except Exception as exc:
-        all_ids = []
+        editable_ids = []
         st.error(f"Could not load patient IDs: {exc}")
 
-    if all_ids:
+    if not editable_ids:
+        st.info("No editable patients available for your role.")
+    else:
         with st.form("edit_patient"):
-            pid = st.selectbox("Patient ID", all_ids)
+            pid = st.selectbox("Patient ID", editable_ids)
             name = st.text_input("New name")
             contact = st.text_input("New contact")
             diagnosis = st.text_input("New diagnosis")
+            admin_reset = False
+            if role == "admin":
+                admin_reset = st.checkbox(
+                    "Allow reset of anonymized record (Admin only)",
+                    value=False,
+                )
             if st.form_submit_button("Save changes"):
                 if not assert_can_mutate():
                     pass
@@ -333,20 +365,36 @@ def page_patients() -> None:
                     st.error("All fields are required (validation).")
                 else:
                     try:
-                        ok = db.update_patient(pid, name, contact, diagnosis)
-                        if ok:
+                        status = db.update_patient(
+                            pid,
+                            name,
+                            contact,
+                            diagnosis,
+                            allow_anonymized_reset=(role == "admin" and admin_reset),
+                        )
+                        if status == "ok":
                             audit.write_log(
                                 user["user_id"],
                                 role,
                                 "update",
                                 f"Updated patient_id={pid} "
-                                "(why: record correction; anonymization reset)",
+                                "(why: record correction)",
                             )
                             mark_sync()
-                            st.success(
-                                "Patient updated. Re-run Anonymize if needed."
-                            )
+                            st.success("Patient updated.")
                             st.rerun()
+                        elif status == "blocked_anonymized":
+                            audit.write_log(
+                                user["user_id"],
+                                role,
+                                "update",
+                                f"DENIED edit patient_id={pid} "
+                                "(why: record already anonymized)",
+                            )
+                            st.error(
+                                "Blocked: record is anonymized. "
+                                "Receptionist cannot edit it; Admin must enable reset."
+                            )
                         else:
                             st.error("Patient not found.")
                     except Exception as exc:
@@ -355,7 +403,7 @@ def page_patients() -> None:
 
 def page_anonymize() -> None:
     if not require_role("admin"):
-        st.error("Unauthorized. Admin only.")
+        deny_access("Unauthorized. Admin only.")
         return
 
     user = current_user()
@@ -439,7 +487,7 @@ def page_anonymize() -> None:
 
 def page_audit_log() -> None:
     if not require_role("admin"):
-        st.error("Unauthorized. Integrity Audit Log is Admin only.")
+        deny_access("Unauthorized. Integrity Audit Log is Admin only.")
         return
 
     user = current_user()
@@ -481,12 +529,15 @@ def page_audit_log() -> None:
 
 def page_export() -> None:
     if not require_role("admin"):
-        st.error("Unauthorized. Export is Admin only.")
+        deny_access("Unauthorized. Export is Admin only.")
         return
 
     user = current_user()
     st.subheader("Backup / CSV Export")
-    st.caption("Availability: recoverable exports of patients and logs.")
+    st.caption(
+        "Availability: recoverable exports. "
+        "Prefer anonymized export for sharing; full export is Admin recovery only."
+    )
     log_page_view_once(
         "export",
         "Admin opened Backup/Export page (why: recovery planning)",
@@ -497,21 +548,54 @@ def page_export() -> None:
         logs = audit.fetch_logs(limit=5000)
         mark_sync()
 
-        p_csv = (
+        anon_rows = [
+            {
+                "patient_id": p["patient_id"],
+                "anonymized_name": p["anonymized_name"],
+                "anonymized_contact": p["anonymized_contact"],
+                "anonymized_diagnosis": p["anonymized_diagnosis"],
+                "is_anonymized": p["is_anonymized"],
+                "consent_given": p["consent_given"],
+                "retention_until": p["retention_until"],
+                "date_added": p["date_added"],
+            }
+            for p in patients
+        ]
+
+        full_csv = (
             pd.DataFrame(patients).to_csv(index=False).encode("utf-8")
             if patients
+            else b""
+        )
+        anon_csv = (
+            pd.DataFrame(anon_rows).to_csv(index=False).encode("utf-8")
+            if anon_rows
             else b""
         )
         l_csv = (
             pd.DataFrame(logs).to_csv(index=False).encode("utf-8") if logs else b""
         )
 
-        c1, c2 = st.columns(2)
+        c1, c2, c3 = st.columns(3)
         with c1:
             if st.download_button(
-                "Download patients CSV",
-                data=p_csv,
-                file_name="patients_backup.csv",
+                "Anonymized patients CSV",
+                data=anon_csv,
+                file_name="patients_anonymized.csv",
+                mime="text/csv",
+                disabled=not anon_rows,
+            ):
+                audit.write_log(
+                    user["user_id"],
+                    user["role"],
+                    "export",
+                    "Exported anonymized patients CSV (why: minimized backup)",
+                )
+        with c2:
+            if st.download_button(
+                "Full Admin recovery CSV",
+                data=full_csv,
+                file_name="patients_full_backup.csv",
                 mime="text/csv",
                 disabled=not patients,
             ):
@@ -519,9 +603,9 @@ def page_export() -> None:
                     user["user_id"],
                     user["role"],
                     "export",
-                    "Exported patients CSV (why: backup/recovery)",
+                    "Exported FULL patients CSV (why: admin disaster recovery)",
                 )
-        with c2:
+        with c3:
             if st.download_button(
                 "Download logs CSV",
                 data=l_csv,
@@ -541,7 +625,7 @@ def page_export() -> None:
 
 def page_activity() -> None:
     if not require_role("admin"):
-        st.error("Unauthorized.")
+        deny_access("Unauthorized. Admin only.")
         return
 
     st.subheader("Activity Graphs")
@@ -564,7 +648,7 @@ def page_activity() -> None:
 
 def page_retention() -> None:
     if not require_role("admin"):
-        st.error("Unauthorized.")
+        deny_access("Unauthorized. Admin only.")
         return
 
     user = current_user()

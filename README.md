@@ -50,17 +50,25 @@ Passwords are stored as **SHA-256 hashes** (hashlib), not plaintext.
 - `Assignment4.ipynb` — commented walkthrough
 - `hospital.db` — generated SQLite database
 
-## PDF report checklist (3–5 pages)
+## Submission pack
 
-1. System overview diagram with **CIA layers**
-2. Screenshots: login (+ consent), anonymization, Integrity Audit Log
-3. Discussion: CIA implementation + GDPR alignment (link to lecture themes)
-4. Optional: Drive link for 2–3 min demo video
+| Deliverable | Status |
+|-------------|--------|
+| Source `.py` + `hospital.db` | Ready |
+| `Assignment4.ipynb` (commented steps) | Ready — run top to bottom |
+| PDF report (3–5 pages) | Draft in `Assignment4_Report_Draft.md` → export to PDF after screenshots |
+| Demo video | Optional |
 
-## Assignment workflow to demo
+### PDF checklist
+1. CIA-layer system diagram (already in draft)
+2. Screenshots: consent/login, Anonymize Data, Integrity Audit Log
+3. CIA + GDPR discussion (already drafted; edit with your name)
+4. Optional Drive demo link
 
-1. Accept consent → login as each role  
-2. Receptionist adds a patient (cannot see sensitive columns in list)  
-3. Admin runs **Anonymize Data**  
-4. Doctor views anonymized fields only  
-5. Admin opens **Integrity Audit Log** and exports CSV  
+## Demo workflow (for screenshots)
+
+1. `streamlit run app.py` → accept consent → login  
+2. As `Alice_recep`: confirm sensitive columns hidden; add/edit OK  
+3. As `admin`: **Anonymize Data** → decrypt demo  
+4. As `Dr. Bob`: anonymized columns only  
+5. As `admin`: **Integrity Audit Log** + CSV export  
